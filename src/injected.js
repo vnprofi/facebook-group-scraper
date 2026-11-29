@@ -5,7 +5,8 @@
  * ответы GraphQL и складывает данные в глобальные массивы:
  *
  *   window.__fbMembers  — участники групп
- *   window.__fbPosts    — посты из ленты (профиль пользователя)
+ *   window.__fbPosts    — посты со страницы профиля
+ *   window.__fbFeed     — посты главной новостной ленты
  *   window.__fbComments — комментарии, загруженные при раскрытии постов
  *   window.__fbProfile  — шапка профиля (пары «поле — значение»)
  *
@@ -41,6 +42,8 @@
     'Ссылка на пост',
     'Медиа',
     'Видео',
+    'Группа (ID)',
+    'Категория',
     'Реакции',
     'Реакции (по типам)',
     'Комментарии',
@@ -70,9 +73,11 @@
   // Индексы служебных колонок в строках таблиц.
   var POST_MEDIA_COLUMN = 6;
   var POST_VIDEO_COLUMN = 7;
-  var POST_REACTION_COUNT_COLUMN = 8;
-  var POST_REACTION_TYPES_COLUMN = 9;
-  var POST_COMMENT_COUNT_COLUMN = 10;
+  var POST_GROUP_COLUMN = 8;
+  var POST_CATEGORY_COLUMN = 9;
+  var POST_REACTION_COUNT_COLUMN = 10;
+  var POST_REACTION_TYPES_COLUMN = 11;
+  var POST_COMMENT_COUNT_COLUMN = 12;
   var POST_REACTORS_COLUMN = POST_HEADERS.length - 2;
   var POST_MUTUAL_COLUMN = POST_HEADERS.length - 1;
   var COMMENT_REACTION_COUNT_COLUMN = 10;
@@ -109,9 +114,11 @@
   window.__fbMembers = window.__fbMembers || [MEMBER_HEADERS.slice()];
   window.__fbPosts = window.__fbPosts || [POST_HEADERS.slice()];
   window.__fbComments = window.__fbComments || [COMMENT_HEADERS.slice()];
+  window.__fbFeed = window.__fbFeed || [POST_HEADERS.slice()];
   window.__fbMemberIds = window.__fbMemberIds || Object.create(null);
   window.__fbPostIds = window.__fbPostIds || Object.create(null);
   window.__fbCommentIds = window.__fbCommentIds || Object.create(null);
+  window.__fbFeedIds = window.__fbFeedIds || Object.create(null);
   window.__fbProfile = window.__fbProfile || [];
 
   // feedback.id → строка поста или комментария.
@@ -1003,26 +1010,35 @@
     return out;
   }
 
-  function collectStoryNodes(value, out, depth) {
+  // При обходе дерева запоминаем категорию юнита ленты (ORGANIC,
+  // ENGAGEMENT_QP...): она лежит на обёртке вокруг Story.
+  function collectStoryNodes(value, out, depth, category) {
     if (!value || typeof value !== 'object' || depth > 30) return;
 
     if (Array.isArray(value)) {
-      for (var i = 0; i < value.length; i++) collectStoryNodes(value[i], out, depth + 1);
+      for (var i = 0; i < value.length; i++) {
+        collectStoryNodes(value[i], out, depth + 1, category);
+      }
       return;
     }
 
+    var childCategory = category;
+    if (typeof value.category === 'string' && value.category && value.__isFeedUnit) {
+      childCategory = value.category;
+    }
+
     if (value.__typename === 'Story' && (value.comet_sections || value.creation_time || value.attachments)) {
-      out.push(value);
+      out.push({ node: value, category: category });
     }
 
     for (var key in value) {
       if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
       var child = value[key];
-      if (child && typeof child === 'object') collectStoryNodes(child, out, depth + 1);
+      if (child && typeof child === 'object') collectStoryNodes(child, out, depth + 1, childCategory);
     }
   }
 
-  function storyToRow(node) {
+  function storyToRow(node, category) {
     if (!node || node.sponsored_data) return null;
 
     var sections = node.comet_sections || {};
@@ -1092,6 +1108,16 @@
     var feedbacks = storyFeedbacks(node);
     var stats = postStats(feedbacks);
 
+    // Пост из группы: id группы лежит в feedback.associated_group.
+    var groupId = '';
+    for (var g = 0; g < feedbacks.length; g++) {
+      var assoc = feedbacks[g] && feedbacks[g].associated_group;
+      if (assoc && assoc.id) {
+        groupId = String(assoc.id);
+        break;
+      }
+    }
+
     var id = node.post_id ? String(node.post_id) : String(node.id || link);
     if (!id) return null;
     if (!text && !mediaText && !videoText && !link) return null;
@@ -1105,6 +1131,8 @@
       link,
       mediaText,
       videoText,
+      groupId,
+      typeof category === 'string' ? category : '',
       stats[0],
       stats[1],
       stats[2],
@@ -1119,18 +1147,23 @@
 
     for (var i = 0; i < payloads.length; i++) {
       var nodes = [];
-      collectStoryNodes(payloads[i], nodes, 0);
+      collectStoryNodes(payloads[i], nodes, 0, '');
 
       for (var j = 0; j < nodes.length; j++) {
-        var row = storyToRow(nodes[j]);
+        var row = storyToRow(nodes[j].node, nodes[j].category);
         if (!row) continue;
-        if (window.__fbPostIds[row[0]]) continue;
-        window.__fbPostIds[row[0]] = true;
-        window.__fbPosts.push(row);
 
-        var feedbacks = storyFeedbacks(nodes[j]);
+        // Лента собирается в отдельную таблицу, посты профиля — в свою.
+        var isFeed = state.kind === 'feed';
+        var rows = isFeed ? window.__fbFeed : window.__fbPosts;
+        var ids = isFeed ? window.__fbFeedIds : window.__fbPostIds;
+        if (ids[row[0]]) continue;
+        ids[row[0]] = true;
+        rows.push(row);
+
+        var feedbacks = storyFeedbacks(nodes[j].node);
         for (var k = 0; k < feedbacks.length; k++) {
-          registerFeedbackTarget(feedbacks[k], 'post', row);
+          registerFeedbackTarget(feedbacks[k], isFeed ? 'feed' : 'post', row);
         }
 
         added++;
@@ -1465,12 +1498,14 @@
   function activeList() {
     if (state.kind === 'posts') return window.__fbPosts;
     if (state.kind === 'comments') return window.__fbComments;
+    if (state.kind === 'feed') return window.__fbFeed;
     return window.__fbMembers;
   }
 
   function overlayLabel() {
     if (state.kind === 'posts') return 'Посты:';
     if (state.kind === 'comments') return 'Комментарии:';
+    if (state.kind === 'feed') return 'Лента:';
     return 'Участники группы:';
   }
 
@@ -1681,6 +1716,7 @@
   window.__fbsoftStart = function (kind, mode) {
     if (kind === 'posts') state.kind = 'posts';
     else if (kind === 'comments') state.kind = 'comments';
+    else if (kind === 'feed') state.kind = 'feed';
     else state.kind = 'members';
 
     ensureOverlay();
@@ -1690,7 +1726,7 @@
       collectProfileHeader();
     }
 
-    if (mode === 'auto' && state.kind === 'members') {
+    if (mode === 'auto' && (state.kind === 'members' || state.kind === 'feed')) {
       startAutoScroll();
     } else {
       stopScroll();
@@ -1708,7 +1744,8 @@
       kind: state.kind,
       scrolling: state.scrolling,
       count: currentCount(),
-      comments: Math.max(0, (window.__fbComments || []).length - 1)
+      comments: Math.max(0, (window.__fbComments || []).length - 1),
+      feed: Math.max(0, (window.__fbFeed || []).length - 1)
     };
   };
 
@@ -1734,6 +1771,10 @@
       window.__fbComments = [COMMENT_HEADERS.slice()];
       window.__fbCommentIds = Object.create(null);
       clearReactions('comment');
+    } else if (kind === 'feed') {
+      window.__fbFeed = [POST_HEADERS.slice()];
+      window.__fbFeedIds = Object.create(null);
+      clearReactions('feed');
     } else {
       window.__fbMembers = [MEMBER_HEADERS.slice()];
       window.__fbMemberIds = Object.create(null);
