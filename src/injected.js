@@ -9,9 +9,11 @@
  *   window.__fbComments — комментарии, загруженные при раскрытии постов
  *   window.__fbProfile  — шапка профиля (пары «поле — значение»)
  *
- * Реакции собираются из ответов подсказки (CometUFI*ReactionIconTooltip*).
- * У каждого поста и комментария есть feedback.id — по нему реакции
- * привязываются к нужной строке.
+ * Реакции собираются из ответов подсказки (CometUFI*ReactionIconTooltip*)
+ * и диалога «Все реакции» (CometUFIReactionsDialog*). У каждого поста и
+ * комментария есть feedback.id — по нему реакции привязываются к нужной
+ * строке. Для каждого реактора сохраняются тип реакции и число общих
+ * друзей, для ответов на комментарии — родительский комментарий.
  *
  * Экспорт в CSV/XLSX выполняет приложение (main process), скрипт только
  * собирает данные и управляет прокруткой.
@@ -38,10 +40,12 @@
     'Текст поста',
     'Ссылка на пост',
     'Медиа',
+    'Видео',
     'Реакции',
     'Реакции (по типам)',
     'Комментарии',
-    'Кто отреагировал'
+    'Кто отреагировал',
+    'Общие друзья реакторов'
   ];
 
   var COMMENT_HEADERS = [
@@ -57,17 +61,28 @@
     'Дата',
     'Реакции',
     'Ссылка на комментарий',
-    'Кто отреагировал'
+    'Ответ на (ID комментария)',
+    'Уровень ветки',
+    'Кто отреагировал',
+    'Общие друзья реакторов'
   ];
 
   // Индексы служебных колонок в строках таблиц.
-  var POST_REACTION_COUNT_COLUMN = 7;
-  var POST_REACTION_TYPES_COLUMN = 8;
-  var POST_COMMENT_COUNT_COLUMN = 9;
-  var POST_REACTORS_COLUMN = POST_HEADERS.length - 1;
+  var POST_MEDIA_COLUMN = 6;
+  var POST_VIDEO_COLUMN = 7;
+  var POST_REACTION_COUNT_COLUMN = 8;
+  var POST_REACTION_TYPES_COLUMN = 9;
+  var POST_COMMENT_COUNT_COLUMN = 10;
+  var POST_REACTORS_COLUMN = POST_HEADERS.length - 2;
+  var POST_MUTUAL_COLUMN = POST_HEADERS.length - 1;
   var COMMENT_REACTION_COUNT_COLUMN = 10;
-  var COMMENT_REACTORS_COLUMN = COMMENT_HEADERS.length - 1;
+  var COMMENT_REPLY_TO_COLUMN = 12;
+  var COMMENT_DEPTH_COLUMN = 13;
+  var COMMENT_REACTORS_COLUMN = COMMENT_HEADERS.length - 2;
+  var COMMENT_MUTUAL_COLUMN = COMMENT_HEADERS.length - 1;
 
+  // Названия по id реакции — запасной вариант, когда в ответе нет
+  // localized_name (Facebook почти всегда его присылает).
   var REACTION_NAMES = {
     '1635855486666999': 'Нравится',
     '1678524932434102': 'Супер',
@@ -76,6 +91,19 @@
     '478547315650144': 'Удивление',
     '908563459236466': 'Печаль',
     '444813342392137': 'Злость'
+  };
+
+  // Тип реакции из feedback_reaction_info.reaction_type у реактора.
+  var REACTION_TYPE_NAMES = {
+    'LIKE': 'Нравится',
+    'LOVE': 'Супер',
+    'HAHA': 'Ха-ха',
+    'WOW': 'Удивление',
+    'SORRY': 'Печаль',
+    'ANGER': 'Злость',
+    'ANGRY': 'Злость',
+    'SUPPORT': 'Поддерживаю',
+    'CAARE': 'Забота'
   };
 
   window.__fbMembers = window.__fbMembers || [MEMBER_HEADERS.slice()];
@@ -133,6 +161,14 @@
       if (typeof value === 'string' && value.trim()) return value.trim();
     }
     return '';
+  }
+
+  // Первый непустой массив из списка кандидатов.
+  function firstNonEmptyArray(values) {
+    for (var i = 0; i < values.length; i++) {
+      if (Array.isArray(values[i]) && values[i].length) return values[i];
+    }
+    return null;
   }
 
   function pad2(n) {
@@ -531,9 +567,37 @@
   // Посты
   // ---------------------------------------------------------------------
 
-  function imagesFromAttachments(attachments) {
-    var urls = [];
-    if (!Array.isArray(attachments)) return urls;
+  // Медиа-узел может быть фото или видео. У видео превью лежит
+  // в first_frame_thumbnail, а прямая ссылка — в playable_url.
+  function collectMediaNode(media, images, videos) {
+    if (!media || typeof media !== 'object') return;
+
+    var isVideo =
+      media.__typename === 'Video' ||
+      media.__isMedia === 'Video' ||
+      media.videoType != null ||
+      media.playable_url != null ||
+      media.playableUrl != null;
+
+    if (isVideo) {
+      var playable = absoluteUrl(media.playable_url || media.playableUrl || '');
+      if (playable) videos.push(playable);
+      var thumbnail = absoluteUrl(media.first_frame_thumbnail || '');
+      if (thumbnail) images.push(thumbnail);
+      if (media.image && media.image.uri) images.push(absoluteUrl(media.image.uri));
+      return;
+    }
+
+    if (media.image && media.image.uri) images.push(absoluteUrl(media.image.uri));
+    if (media.viewer_image && media.viewer_image.uri) images.push(absoluteUrl(media.viewer_image.uri));
+    if (media.photo_image && media.photo_image.uri) images.push(absoluteUrl(media.photo_image.uri));
+    if (typeof media.uri === 'string' && media.uri) images.push(absoluteUrl(media.uri));
+  }
+
+  function mediaFromAttachments(attachments) {
+    var images = [];
+    var videos = [];
+    if (!Array.isArray(attachments)) return { images: images, videos: videos };
 
     for (var i = 0; i < attachments.length; i++) {
       var attachment = attachments[i] || {};
@@ -544,23 +608,16 @@
       if (Array.isArray(subNodes)) {
         for (var j = 0; j < subNodes.length; j++) {
           var subMedia = (subNodes[j] && subNodes[j].media) || {};
-          if (subMedia.image && subMedia.image.uri) urls.push(subMedia.image.uri);
-          else if (subMedia.viewer_image && subMedia.viewer_image.uri) urls.push(subMedia.viewer_image.uri);
+          collectMediaNode(subMedia, images, videos);
         }
       }
 
-      if (attachment.media && attachment.media.image && attachment.media.image.uri) {
-        urls.push(attachment.media.image.uri);
-      }
-      if (styled.media && styled.media.image && styled.media.image.uri) {
-        urls.push(styled.media.image.uri);
-      }
-      if (styled.image && styled.image.uri) {
-        urls.push(styled.image.uri);
-      }
+      collectMediaNode(attachment.media, images, videos);
+      collectMediaNode(styled.media, images, videos);
+      collectMediaNode(styled.image, images, videos);
     }
 
-    return unique(urls);
+    return { images: unique(images), videos: unique(videos) };
   }
 
   function firstAttachmentLink(attachments) {
@@ -588,11 +645,22 @@
     if (value.count_reduced != null && value.count_reduced !== '') {
       return String(value.count_reduced).trim();
     }
+    if (typeof value.reaction_count_reduced === 'string' && value.reaction_count_reduced.trim()) {
+      return value.reaction_count_reduced.trim();
+    }
     if (typeof value.count === 'number') return String(value.count);
     if (typeof value.count === 'string' && value.count.trim()) return value.count.trim();
     if (typeof value.total_count === 'number') return String(value.total_count);
     if (typeof value.reaction_count === 'number') return String(value.reaction_count);
     return '';
+  }
+
+  // Название реакции: сначала localized_name из ответа, словарь — запасной.
+  function reactionLabel(node, id) {
+    if (node && typeof node.localized_name === 'string' && node.localized_name.trim()) {
+      return node.localized_name.trim();
+    }
+    return REACTION_NAMES[id] || id || 'Реакция';
   }
 
   function reactionBreakdown(feedback) {
@@ -610,8 +678,7 @@
       var id = node.id ? String(node.id) : '';
       var count = countText(item);
       if (!count) continue;
-      var name = REACTION_NAMES[id] || id || 'Реакция';
-      parts.push(name + ' ' + count);
+      parts.push(reactionLabel(node, id) + ' ' + count);
     }
 
     return parts.join(' · ');
@@ -624,6 +691,25 @@
     var comments = rendering && rendering.comments;
     if (!comments || typeof comments !== 'object') return '';
     return countText(comments.total_count) || countText(comments);
+  }
+
+  // Сумма по типам реакций из top_reactions — запасной счётчик, когда у
+  // feedback нет прямых счётчиков. Суммировать можно только числовые count,
+  // сокращённые («1,2 тыс.») нельзя — тогда возвращаем пусто.
+  function summaryReactionTotal(feedback) {
+    var top = feedback && feedback.top_reactions;
+    var items = top && Array.isArray(top.summary) ? top.summary
+      : top && Array.isArray(top.edges) ? top.edges
+        : [];
+    if (!items.length) return '';
+
+    var sum = 0;
+    for (var i = 0; i < items.length; i++) {
+      var count = countText(items[i] || {});
+      if (!/^\d+$/.test(count)) return '';
+      sum += parseInt(count, 10);
+    }
+    return String(sum);
   }
 
   function postStats(feedbacks) {
@@ -639,7 +725,8 @@
         reactions =
           countText(feedback.unified_reactors) ||
           countText(feedback.reactors) ||
-          countText(feedback.reaction_count);
+          countText(feedback.reaction_count) ||
+          summaryReactionTotal(feedback);
       }
       if (!breakdown) breakdown = reactionBreakdown(feedback);
 
@@ -726,12 +813,18 @@
     if (!target || !target.row || !entry) return;
 
     if (target.type === 'comment') {
-      target.row[COMMENT_REACTORS_COLUMN] = entry.names.join(', ');
+      target.row[COMMENT_REACTORS_COLUMN] = reactorsText(entry);
+      if (!target.row[COMMENT_MUTUAL_COLUMN] && entry.people.length) {
+        target.row[COMMENT_MUTUAL_COLUMN] = mutualText(entry);
+      }
       if (!target.row[COMMENT_REACTION_COUNT_COLUMN] && entry.total) {
         target.row[COMMENT_REACTION_COUNT_COLUMN] = entry.total;
       }
     } else {
-      target.row[POST_REACTORS_COLUMN] = entry.names.join(', ');
+      target.row[POST_REACTORS_COLUMN] = reactorsText(entry);
+      if (!target.row[POST_MUTUAL_COLUMN] && entry.people.length) {
+        target.row[POST_MUTUAL_COLUMN] = mutualText(entry);
+      }
       if (!target.row[POST_REACTION_COUNT_COLUMN] && entry.total) {
         target.row[POST_REACTION_COUNT_COLUMN] = entry.total;
       }
@@ -744,7 +837,13 @@
     }
   }
 
-  function addUserNode(entry, node) {
+  function reactionTypeName(value) {
+    var raw = String(value || '').trim();
+    if (!raw) return '';
+    return REACTION_TYPE_NAMES[raw] || raw;
+  }
+
+  function addUserNode(entry, node, reactionType) {
     if (!node || node.__typename !== 'User') return;
 
     var id = node.id ? String(node.id) : '';
@@ -752,9 +851,51 @@
     if (!id && !name) return;
 
     var dedupe = id || name;
-    if (entry.seen[dedupe]) return;
+    if (entry.seen[dedupe]) {
+      // Уже знакомы — дописываем тип реакции, если раньше его не было.
+      if (reactionType) {
+        for (var i = 0; i < entry.people.length; i++) {
+          if (entry.people[i].dedupe === dedupe && !entry.people[i].reaction) {
+            entry.people[i].reaction = reactionType;
+            break;
+          }
+        }
+      }
+      return;
+    }
     entry.seen[dedupe] = true;
-    entry.names.push(name ? (id ? name + ' (' + id + ')' : name) : id);
+    entry.people.push({
+      dedupe: dedupe,
+      name: name,
+      id: id,
+      reaction: reactionType || '',
+      // -1 — поля mutual_friends в ответе не было.
+      mutual: node.mutual_friends && typeof node.mutual_friends.count === 'number'
+        ? node.mutual_friends.count
+        : -1
+    });
+  }
+
+  function reactorsText(entry) {
+    var parts = [];
+    for (var i = 0; i < entry.people.length; i++) {
+      var person = entry.people[i];
+      var label = person.name || '';
+      if (person.id) label += (label ? ' (' + person.id + ')' : person.id);
+      if (person.reaction) label += ' — ' + person.reaction;
+      if (label) parts.push(label);
+    }
+    return parts.join(', ');
+  }
+
+  // Отдельная колонка: сколько общих друзей у каждого реактора.
+  function mutualText(entry) {
+    var parts = [];
+    for (var i = 0; i < entry.people.length; i++) {
+      var person = entry.people[i];
+      if (person.mutual > 0) parts.push((person.name || person.id) + ': ' + person.mutual);
+    }
+    return parts.join(', ');
   }
 
   function addReactionUsers(feedback) {
@@ -765,7 +906,7 @@
     if (!entry) {
       entry = window.__fbReactions[key] = {
         seen: Object.create(null),
-        names: [],
+        people: [],
         total: '',
         breakdown: '',
         comments: ''
@@ -776,11 +917,21 @@
     for (var i = 0; i < nodes.length; i++) addUserNode(entry, nodes[i]);
 
     // Список реакторов из карточки/диалога «Все реакции» приходит
-    // в reactors.edges, а не reactors.nodes.
+    // в reactors.edges, а не reactors.nodes. В edge лежит и тип реакции.
     var edges = (feedback.reactors && Array.isArray(feedback.reactors.edges)) ? feedback.reactors.edges : [];
     for (var e = 0; e < edges.length; e++) {
       var edge = edges[e] || {};
-      addUserNode(entry, edge.node);
+      var info = edge.feedback_reaction_info || {};
+      addUserNode(entry, edge.node, reactionTypeName(info.reaction_type));
+    }
+
+    // Вкладка «Важные» в диалоге реакций.
+    var important = feedback.important_reactors;
+    var importantEdges = important && Array.isArray(important.edges) ? important.edges : [];
+    for (var w = 0; w < importantEdges.length; w++) {
+      var importantEdge = importantEdges[w] || {};
+      var importantInfo = importantEdge.feedback_reaction_info || {};
+      addUserNode(entry, importantEdge.node, reactionTypeName(importantInfo.reaction_type));
     }
 
     // Подсказка при наведении: в каждом summary-элементе лежат несколько
@@ -805,6 +956,8 @@
       countText(feedback.unified_reactors) ||
       countText(feedback.reaction_count) ||
       entry.total;
+
+    if (!entry.total) entry.total = summaryReactionTotal(feedback);
 
     if (!entry.breakdown) entry.breakdown = reactionBreakdown(feedback);
 
@@ -902,8 +1055,29 @@
         (messageStory.feedback && messageStory.feedback.owning_profile) ||
         null;
 
-    var authorName = owningProfile && owningProfile.name ? owningProfile.name : '';
+    var authorName = owningProfile && owningProfile.name ? String(owningProfile.name) : '';
     var authorId = owningProfile && owningProfile.id ? String(owningProfile.id) : '';
+
+    // owning_profile бывает пуст — берём автора из actors.
+    if (!authorName && !authorId) {
+      var actors = firstNonEmptyArray([
+        node.actors,
+        contentStory.actors,
+        messageStory.actors,
+        node.creation_story && node.creation_story.actors
+      ]);
+      if (actors) {
+        for (var a = 0; a < actors.length; a++) {
+          var actor = actors[a] || {};
+          if (actor.name || actor.id) {
+            authorName = actor.name ? String(actor.name) : '';
+            authorId = actor.id ? String(actor.id) : '';
+            break;
+          }
+        }
+      }
+    }
+
     var authorLink = authorId ? 'https://www.facebook.com/profile.php?id=' + authorId : '';
 
     var attachments = []
@@ -911,14 +1085,16 @@
       .concat(Array.isArray(contentStory.attachments) ? contentStory.attachments : [])
       .concat(Array.isArray(messageStory.attachments) ? messageStory.attachments : []);
 
-    var media = unique(imagesFromAttachments(attachments)).slice(0, 5).join(' | ');
+    var media = mediaFromAttachments(attachments);
+    var mediaText = media.images.slice(0, 5).join(' | ');
+    var videoText = media.videos.join(' | ');
 
     var feedbacks = storyFeedbacks(node);
     var stats = postStats(feedbacks);
 
     var id = node.post_id ? String(node.post_id) : String(node.id || link);
     if (!id) return null;
-    if (!text && !media && !link) return null;
+    if (!text && !mediaText && !videoText && !link) return null;
 
     return [
       id,
@@ -927,10 +1103,12 @@
       authorLink,
       text,
       link,
-      media,
+      mediaText,
+      videoText,
       stats[0],
       stats[1],
       stats[2],
+      '',
       ''
     ];
   }
@@ -1009,24 +1187,34 @@
     return value.__typename === 'Comment' || !!value.legacy_fbid;
   }
 
-  function collectCommentNodes(value, out, depth) {
+  // При обходе дерева запоминаем feedback-узел-предка: replies_connection
+  // принадлежит feedback родительского комментария, поэтому вложенные
+  // ответы связываются с ним.
+  function collectCommentNodes(value, out, depth, parentFeedback) {
     if (!value || typeof value !== 'object' || depth > 40) return;
 
     if (Array.isArray(value)) {
-      for (var i = 0; i < value.length; i++) collectCommentNodes(value[i], out, depth + 1);
+      for (var i = 0; i < value.length; i++) {
+        collectCommentNodes(value[i], out, depth + 1, parentFeedback);
+      }
       return;
     }
 
-    if (isCommentNode(value)) out.push(value);
+    var childFeedback = parentFeedback;
+    if (value.__typename === 'Feedback' && looksLikeFeedbackId(value.id)) {
+      childFeedback = feedbackKey(value.id);
+    }
+
+    if (isCommentNode(value)) out.push({ node: value, parentFeedback: parentFeedback });
 
     for (var key in value) {
       if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
       var child = value[key];
-      if (child && typeof child === 'object') collectCommentNodes(child, out, depth + 1);
+      if (child && typeof child === 'object') collectCommentNodes(child, out, depth + 1, childFeedback);
     }
   }
 
-  function commentToRow(comment) {
+  function commentToRow(comment, parentFeedback) {
     var author = comment.author || {};
     var authorId = author.id ? String(author.id) : '';
     var authorName = author.name ? String(author.name) : '';
@@ -1061,6 +1249,20 @@
       countText(feedback.reaction_count) ||
       countText(feedback.unified_reactors);
 
+    // Ответы на комментарии: в variables запроса подгружаемой ветки лежит
+    // feedback родительского комментария (variables.id). Он уже связан со
+    // строкой родителя — оттуда берём его ID. Сам комментарий при этом
+    // получает предка только если тот действительно комментарий, а не пост.
+    var depth = typeof comment.depth === 'number' ? comment.depth : 0;
+    var replyTo = '';
+    if (parentFeedback && (depth > 1 || depth === 0)) {
+      var parentTarget = window.__fbFeedbackTargets[parentFeedback];
+      if (parentTarget && parentTarget.type === 'comment' && parentTarget.row && parentTarget.row[0]) {
+        replyTo = String(parentTarget.row[0]);
+        if (!depth) depth = 2;
+      }
+    }
+
     window.__fbCommentIds[key] = true;
     return [
       commentId,
@@ -1075,23 +1277,66 @@
       formatDate(comment.created_time),
       reactions,
       permalink,
+      replyTo,
+      depth > 0 ? String(depth) : '',
+      '',
       ''
     ];
   }
 
-  function parseComments(text) {
+  // В variables запроса «ответы на комментарий» лежит feedback родителя.
+  function feedbackIdFromRequest(body) {
+    if (!body || typeof body !== 'string') return '';
+
+    var raw = '';
+    if (/^\s*\[/.test(body)) {
+      // Тело в виде JSON-массива пар «имя — значение».
+      try {
+        var pairs = JSON.parse(body);
+        var map = Object.create(null);
+        for (var i = 0; i < pairs.length; i++) {
+          if (Array.isArray(pairs[i]) && pairs[i].length >= 2) {
+            map[pairs[i][0]] = pairs[i][1];
+          }
+        }
+        raw = typeof map.variables === 'string' ? map.variables : '';
+      } catch (e) {
+        return '';
+      }
+    } else {
+      var match = body.match(/(?:^|&)variables=([^&]+)/);
+      if (!match) return '';
+      try {
+        raw = decodeURIComponent(match[1].replace(/\+/g, ' '));
+      } catch (e) {
+        return '';
+      }
+    }
+
+    if (!raw) return '';
+    try {
+      var variables = JSON.parse(raw);
+      if (variables && typeof variables.id === 'string' && looksLikeFeedbackId(variables.id)) {
+        return feedbackKey(variables.id);
+      }
+    } catch (e) { /* variables не JSON */ }
+    return '';
+  }
+
+  function parseComments(text, requestBody) {
     var payloads = parsePayloads(text);
+    var parentFeedback = feedbackIdFromRequest(requestBody);
     var added = 0;
 
     for (var i = 0; i < payloads.length; i++) {
       var nodes = [];
-      collectCommentNodes(payloads[i], nodes, 0);
+      collectCommentNodes(payloads[i], nodes, 0, parentFeedback);
 
       for (var j = 0; j < nodes.length; j++) {
-        var row = commentToRow(nodes[j]);
+        var row = commentToRow(nodes[j].node, nodes[j].parentFeedback);
         if (!row) continue;
         window.__fbComments.push(row);
-        registerFeedbackTarget(nodes[j].feedback, 'comment', row);
+        registerFeedbackTarget(nodes[j].node.feedback, 'comment', row);
         added++;
       }
     }
@@ -1124,7 +1369,7 @@
     return typeof url === 'string' && url.indexOf('/api/graphql') !== -1;
   }
 
-  function handleText(text) {
+  function handleText(text, requestBody) {
     if (!text || typeof text !== 'string') return;
     if (text.length < 40) return;
 
@@ -1148,7 +1393,7 @@
       if (text.indexOf('"__typename":"Comment"') !== -1 ||
           text.indexOf('"legacy_fbid"') !== -1 ||
           text.indexOf('CommentsListComponentsPaginationQuery') !== -1) {
-        parseComments(text);
+        parseComments(text, requestBody);
       }
     } catch (e) { /* см. выше */ }
 
@@ -1168,16 +1413,19 @@
     var nativeSend = XMLHttpRequest.prototype.send;
     XMLHttpRequest.prototype.send = function () {
       var xhr = this;
+      // Тело запроса нужно, чтобы связать ответы на комментарий
+      // с родительским комментарием (variables.id в запросе).
+      var requestBody = arguments.length && typeof arguments[0] === 'string' ? arguments[0] : '';
       xhr.addEventListener('readystatechange', function () {
         if (xhr.readyState !== 4) return;
         try {
           if (!isGraphqlUrl(xhr.responseURL)) return;
           if (xhr.responseType === 'json') {
-            handleText(JSON.stringify(xhr.response || ''));
+            handleText(JSON.stringify(xhr.response || ''), requestBody);
             return;
           }
           if (xhr.responseType && xhr.responseType !== 'text') return;
-          handleText(xhr.responseText);
+          handleText(xhr.responseText, requestBody);
         } catch (e) { /* ответ недоступен */ }
       });
       return nativeSend.apply(this, arguments);
@@ -1187,8 +1435,10 @@
       var nativeFetch = window.fetch;
       window.fetch = function () {
         var requestUrl = '';
+        var requestBody = '';
         try {
           requestUrl = typeof arguments[0] === 'string' ? arguments[0] : (arguments[0] && arguments[0].url) || '';
+          requestBody = arguments[1] && typeof arguments[1].body === 'string' ? arguments[1].body : '';
         } catch (e) { /* ignore */ }
 
         var promise = nativeFetch.apply(this, arguments);
@@ -1196,7 +1446,9 @@
           promise.then(function (response) {
             try {
               if (!response || !isGraphqlUrl(response.url || requestUrl)) return response;
-              response.clone().text().then(handleText).catch(function () {});
+              response.clone().text().then(function (text) {
+                handleText(text, requestBody);
+              }).catch(function () {});
             } catch (e) { /* ignore */ }
             return response;
           }).catch(function () {});
