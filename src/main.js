@@ -62,7 +62,9 @@ ipcMain.handle('get-script', (event, payload = {}) => {
     ? 'posts'
     : payload.kind === 'comments'
       ? 'comments'
-      : 'members';
+      : payload.kind === 'feed'
+        ? 'feed'
+        : 'members';
   const mode = payload.mode === 'auto' ? 'auto' : 'manual';
 
   const source = fs.readFileSync(path.join(__dirname, 'injected.js'), 'utf8');
@@ -76,7 +78,10 @@ ipcMain.handle('get-script', (event, payload = {}) => {
 function defaultFileName(kind, extension) {
   const date = new Date().toISOString().split('T')[0];
   const base =
-    kind === 'posts' ? 'profile-posts' : kind === 'comments' ? 'post-comments' : 'group-members';
+    kind === 'posts' ? 'profile-posts'
+    : kind === 'comments' ? 'post-comments'
+    : kind === 'feed' ? 'home-feed'
+    : 'group-members';
   return `${base}-${date}.${extension}`;
 }
 
@@ -138,7 +143,10 @@ ipcMain.handle('save-excel', async (event, payload = {}) => {
     });
 
     const sheetName =
-      payload.kind === 'posts' ? 'Посты' : payload.kind === 'comments' ? 'Комментарии' : 'Участники';
+      payload.kind === 'posts' ? 'Посты'
+      : payload.kind === 'comments' ? 'Комментарии'
+      : payload.kind === 'feed' ? 'Лента'
+      : 'Участники';
     XLSX.utils.book_append_sheet(workbook, sheet, sheetName);
     XLSX.writeFile(workbook, filePath);
 
