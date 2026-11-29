@@ -378,6 +378,7 @@
     <nav class="tabs" role="tablist">
       <button class="tab active" data-kind="members" role="tab" aria-selected="true">Участники группы</button>
       <button class="tab" data-kind="posts" role="tab" aria-selected="false">Посты профиля</button>
+      <button class="tab" data-kind="feed" role="tab" aria-selected="false">Лента</button>
       <button class="tab" data-kind="comments" role="tab" aria-selected="false">Комментарии</button>
     </nav>
 
@@ -452,7 +453,7 @@
 
     const state = {
       kind: 'members',
-      counts: { members: 0, posts: 0, comments: 0 },
+      counts: { members: 0, posts: 0, comments: 0, feed: 0 },
       ready: false,
       session: false,
       scrolling: false,
@@ -472,6 +473,18 @@
 
     function isGroupUrl(url) {
       return typeof url === 'string' && /facebook\.com\/groups\//i.test(url);
+    }
+
+    // Главная новостная лента: facebook.com/, /feed, /home.php (sk-параметры не важны).
+    function isHomeFeedUrl(url) {
+      try {
+        const parsed = new URL(url);
+        if (!/(^|\.)facebook\.com$/i.test(parsed.hostname)) return false;
+        const path = parsed.pathname.replace(/\/+$/, '');
+        return path === '' || path === '/feed' || path === '/home.php';
+      } catch (error) {
+        return false;
+      }
     }
 
     function isProfileUrl(url) {
@@ -494,10 +507,11 @@
       els.statusDot.className = 'dot' + (tone ? ' ' + tone : '');
     }
 
-    function setCounts(members, posts, comments) {
+    function setCounts(members, posts, comments, feed) {
       if (members != null) state.counts.members = Math.max(0, members || 0);
       if (posts != null) state.counts.posts = Math.max(0, posts || 0);
       if (comments != null) state.counts.comments = Math.max(0, comments || 0);
+      if (feed != null) state.counts.feed = Math.max(0, feed || 0);
 
       const active = state.counts[state.kind];
       els.count.textContent = String(active);
@@ -519,6 +533,11 @@
       }
       if (/\/(login|checkpoint|recover)/i.test(url)) {
         return { text: 'Войдите в аккаунт Facebook, чтобы продолжить', tone: 'idle' };
+      }
+      if (state.kind === 'feed') {
+        return isHomeFeedUrl(url)
+          ? { text: 'Главная лента. Запустите сбор.', tone: 'ok' }
+          : { text: 'Для сбора ленты откройте главную страницу Facebook', tone: 'idle' };
       }
       if (isGroupUrl(url)) {
         if (state.kind === 'comments') return { text: COMMENTS_HINT, tone: 'ok' };
@@ -555,11 +574,12 @@
 
       const isComments = state.kind === 'comments';
       const isMembers = state.kind === 'members';
+      const isFeed = state.kind === 'feed';
 
-      // Участники собираются автоскроллом, посты — ручной прокруткой,
-      // комментарии — сами, как только открыт пост. Кнопки прокрутки
-      // в режиме комментариев не нужны.
-      els.autoBtn.style.display = isMembers ? '' : 'none';
+      // Участники и лента собираются автоскроллом, посты — ручной
+      // прокруткой, комментарии — сами, как только открыт пост.
+      // Кнопки прокрутки в режиме комментариев не нужны.
+      els.autoBtn.style.display = isMembers || isFeed ? '' : 'none';
       els.manualBtn.style.display = isComments ? 'none' : '';
       els.stopBtn.style.display = isComments ? 'none' : '';
       els.stopBtn.disabled = true;
@@ -688,10 +708,13 @@
       } else if (kind === 'members' && !isGroupUrl(url)) {
         setStatus('Сбор участников доступен только на странице группы', 'error');
         return;
+      } else if (kind === 'feed' && !isHomeFeedUrl(url)) {
+        setStatus('Сбор ленты доступен на главной странице Facebook', 'error');
+        return;
       }
 
       // Для постов и комментариев автоскролл отключён — только ручная прокрутка.
-      const effectiveMode = kind === 'members' ? mode : 'manual';
+      const effectiveMode = kind === 'members' || kind === 'feed' ? mode : 'manual';
 
       try {
         const script = await window.api.getScript(kind, effectiveMode);
@@ -736,6 +759,7 @@
         els.stopBtn.disabled = true;
         if (state.kind === 'posts') setCounts(null, 0);
         else if (state.kind === 'comments') setCounts(null, null, 0);
+        else if (state.kind === 'feed') setCounts(null, null, null, 0);
         else setCounts(0);
         setStatus('Данные сброшены', 'idle');
       } catch (error) {
@@ -752,7 +776,10 @@
         expression =
           'JSON.stringify((window.__fbsoftCollectComments ? window.__fbsoftCollectComments() : window.__fbComments) || [])';
       } else {
-        const variable = state.kind === 'posts' ? '__fbPosts' : '__fbMembers';
+        const variable =
+          state.kind === 'posts' ? '__fbPosts'
+          : state.kind === 'feed' ? '__fbFeed'
+          : '__fbMembers';
         expression = 'JSON.stringify(window.' + variable + ' || [])';
       }
 
@@ -850,6 +877,7 @@
           members: (window.__fbMembers || []).length,
           posts: (window.__fbPosts || []).length,
           comments: (window.__fbComments || []).length,
+          feed: (window.__fbFeed || []).length,
           scrolling: !!(window.__fbsoftStatus && window.__fbsoftStatus().scrolling)
         })`);
 
@@ -857,7 +885,8 @@
         setCounts(
           Math.max(0, snapshot.members - 1),
           Math.max(0, snapshot.posts - 1),
-          Math.max(0, snapshot.comments - 1)
+          Math.max(0, snapshot.comments - 1),
+          Math.max(0, snapshot.feed - 1)
         );
 
         if (snapshot.scrolling !== state.scrolling) {
@@ -886,7 +915,7 @@
         // После полной перезагрузки возвращаем перехватчик, если сбор уже запускали.
         if (state.session) {
           const url = webview.getURL();
-          if (isGroupUrl(url) || isProfileUrl(url)) {
+          if (isGroupUrl(url) || isProfileUrl(url) || isHomeFeedUrl(url)) {
             window.api.getScript(state.kind, 'manual')
               .then((script) => webview.executeJavaScript(script))
               .catch(() => {});
@@ -896,7 +925,7 @@
 
       webview.addEventListener('did-navigate', (event) => {
         updateAddress(event.url);
-        setCounts(0, 0, 0);
+        setCounts(0, 0, 0, 0);
         state.scrolling = false;
         els.stopBtn.disabled = true;
 
